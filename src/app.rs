@@ -10,6 +10,7 @@ pub enum Overlay {
     Toc,
     FileSearch,
     PageSearch,
+    GitStatus,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,7 @@ pub struct App {
     previous_page_match_requested: bool,
     tree_toggle_requested: bool,
     diagram_toggle_requested: bool,
+    git_status_refresh_requested: bool,
 }
 
 impl Default for App {
@@ -91,6 +93,7 @@ impl Default for App {
             previous_page_match_requested: false,
             tree_toggle_requested: false,
             diagram_toggle_requested: false,
+            git_status_refresh_requested: false,
         }
     }
 }
@@ -185,8 +188,22 @@ impl App {
     pub fn take_diagram_toggle_request(&mut self) -> bool {
         std::mem::take(&mut self.diagram_toggle_requested)
     }
+    pub fn take_git_status_refresh_request(&mut self) -> bool {
+        std::mem::take(&mut self.git_status_refresh_requested)
+    }
+    pub fn open_git_status(&mut self) {
+        self.open_overlay(Overlay::GitStatus);
+        self.git_status_refresh_requested = true;
+    }
+    pub fn show_git_status(&mut self) {
+        self.open_overlay(Overlay::GitStatus);
+    }
 
     pub fn update(&mut self, event: AppEvent) {
+        if event == AppEvent::Reload {
+            self.reload_requested = true;
+            return;
+        }
         if self.overlay.is_some() {
             self.update_overlay(event);
             return;
@@ -196,7 +213,6 @@ impl App {
             AppEvent::MoveUp => self.move_up(),
             AppEvent::Activate => self.activate_tree_item(),
             AppEvent::ToggleFocus => self.toggle_focus(),
-            AppEvent::Reload => self.reload_requested = true,
             AppEvent::Quit => self.is_running = false,
             AppEvent::Back => self.back_requested = true,
             AppEvent::Forward => self.forward_requested = true,
@@ -214,6 +230,7 @@ impl App {
             AppEvent::Input('n') => self.next_page_match_requested = true,
             AppEvent::Input('N') => self.previous_page_match_requested = true,
             AppEvent::Input('m') => self.diagram_toggle_requested = true,
+            AppEvent::Input('g') => self.open_git_status(),
             AppEvent::Input(' ') | AppEvent::ToggleTreeNode if self.focus == Focus::FileTree => {
                 self.tree_toggle_requested = true;
             }
@@ -412,6 +429,19 @@ mod tests {
         app.update(AppEvent::Input('m'));
         assert!(app.take_diagram_toggle_request());
         assert!(!app.take_diagram_toggle_request());
+    }
+
+    #[test]
+    fn opens_and_refreshes_the_git_status_overlay() {
+        let mut app = App::new();
+
+        app.update(AppEvent::Input('g'));
+        assert_eq!(app.overlay(), Some(Overlay::GitStatus));
+        assert!(app.take_git_status_refresh_request());
+
+        app.update(AppEvent::Reload);
+        assert!(app.take_reload_request());
+        assert_eq!(app.overlay(), Some(Overlay::GitStatus));
     }
 
     #[test]

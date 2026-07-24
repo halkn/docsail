@@ -39,6 +39,7 @@ pub struct RenderState<'a> {
     pub query: &'a str,
     pub query_cursor: usize,
     pub overlay_results: &'a [String],
+    pub overlay_message: Option<&'a str>,
     pub selected_result: usize,
     pub rendered_diagrams: &'a HashSet<usize>,
     pub diagrams: &'a [(usize, &'a ratatui_image::sliced::SlicedProtocol)],
@@ -70,6 +71,7 @@ pub fn render(frame: &mut Frame<'_>, tree: &FileTree, state: RenderState<'_>) {
             state.query,
             state.query_cursor,
             state.overlay_results,
+            state.overlay_message,
             state.selected_result,
         );
     }
@@ -106,16 +108,28 @@ fn render_overlay(
     query: &str,
     query_cursor: usize,
     results: &[String],
+    message: Option<&str>,
     selected: usize,
 ) {
     let title = match overlay {
         Overlay::Toc => "Table of Contents",
         Overlay::FileSearch => "Find file",
         Overlay::PageSearch => "Find in page",
+        Overlay::GitStatus => "Git status",
     };
     let area = centered_rect(70, 60, frame.area());
     frame.render_widget(ratatui::widgets::Clear, area);
-    let mut lines = vec![Line::from(format!("> {query}"))];
+    let mut lines = if matches!(overlay, Overlay::GitStatus) {
+        vec![Line::from("Enter: open in Hunk   r: refresh   Esc: close")]
+    } else {
+        vec![Line::from(format!("> {query}"))]
+    };
+    if let Some(message) = message {
+        lines.push(Line::from(Span::styled(
+            message.to_owned(),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
     lines.extend(results.iter().enumerate().map(|(index, result)| {
         Line::from(Span::styled(
             result.clone(),
@@ -130,7 +144,7 @@ fn render_overlay(
         Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
         area,
     );
-    if !matches!(overlay, Overlay::Toc) {
+    if !matches!(overlay, Overlay::Toc | Overlay::GitStatus) {
         let (x, y) = overlay_cursor_position(area, &query[..query_cursor]);
         frame.set_cursor_position((x, y));
     }

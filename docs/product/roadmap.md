@@ -20,10 +20,15 @@
 - SVG 生成、`resvg` による RGBA 変換、`ratatui-image` による Terminal 内表示
 - Terminal capability detection、非対応時の fallback、source / rendered 切替、メモリキャッシュ、resize 時の再 raster
 
-## v0.4.0 以降の候補
+## v0.4.0 — Git Status and Hunk
+
+- `g` による Git 状態オーバーレイ
+- staged と unstaged を区別した変更一覧
+- 選択変更を Hunk へ引き渡す Terminal 復帰・再開
+
+## v0.5.0 以降の候補
 
 - broken link と見出しアンカーの検証
 - Azure DevOps Wiki 互換性診断
-- Git 変更ファイルの状態表示と Hunk 連携
 - Mermaid 対応図種の拡張、ディスクキャッシュ
 - 設定ファイルとキーバインド設定

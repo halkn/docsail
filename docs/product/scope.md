@@ -43,10 +43,18 @@ HTML は描画せず、リテラルとして表示する。見出しは Terminal
 
 Mermaid の構文エラー、未対応図種、端末または multiplexer が画像 protocol を透過しない場合は Mermaid ソースを表示する。macOS の Ghostty 上で Herdr を使う場合は Herdr の `experimental.kitty_graphics = true` が必要である。Windows の Herdr における Kitty graphics は Herdr 側で未検証のため、v0.3.0 では Mermaid ソースを表示する。ディスクキャッシュと他図種の品質保証は v0.4.0 以降の対象とする。
 
+## v0.4.0 に含めるもの
+
+- `g` による Git 状態オーバーレイ。起動対象が `docs/` の場合も親 Git リポジトリ全体を対象とする
+- staged、unstaged、未追跡、削除、リネーム、競合の状態表示。staged と unstaged が併存するファイルは別行で表示する
+- 選択した変更を Hunk の `diff` コマンドで開き、終了後に DocSail へ復帰する
+
+DocSail は Git diff を描画しない。Git リポジトリ外、Git または Hunk が利用できない環境では、状態オーバーレイに理由を表示する。
+
 ## v0.1.0 から除外するもの
 
 - Mermaid 図形描画、Terminal 画像表示、外部 SVG/PNG 変換
-- Git diff、Rendered diff、Git 履歴
+- Git diff の自前描画、Rendered diff、Git 履歴
 - broken link 診断
 - Azure DevOps Wiki 固有の表示構文の網羅
 - D2、数式、HTML/CSS の完全再現、Plugin、設定・テーマシステム

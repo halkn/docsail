@@ -10,6 +10,7 @@ use std::{
 pub mod app;
 pub mod diagram;
 pub mod event;
+pub mod git;
 pub mod markdown;
 pub mod terminal;
 pub mod ui;
@@ -94,8 +95,12 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let mut back_history = Vec::<Location>::new();
     let mut forward_history = Vec::<Location>::new();
     let mut last_page_query = String::new();
+    let mut git_status = GitStatus::default();
 
     let run_result = event::run(&mut app, &mut event_source, |app| {
+        if app.take_reload_request() || app.take_git_status_refresh_request() {
+            git_status.refresh(&workspace.tree_root());
+        }
         if let Ok(files) = workspace::discover_markdown_files(&workspace)
             && let Ok(refreshed_tree) =
                 workspace::FileTree::from_files(&workspace.tree_root(), files)
@@ -192,6 +197,21 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                         );
                     }
                 }
+                app::Overlay::GitStatus => {
+                    if let (Some(repository_root), Some(entry)) = (
+                        git_status.repository_root.as_deref(),
+                        git_status.entries.get(app.selected_result()),
+                    ) {
+                        terminal.suspend()?;
+                        let hunk_result = git::run_hunk(repository_root, entry);
+                        terminal.resume()?;
+                        git_status.refresh(&workspace.tree_root());
+                        if let Err(error) = hunk_result {
+                            git_status.message = Some(error.to_string());
+                        }
+                        app.show_git_status();
+                    }
+                }
             }
             document = selected_document(&tree, app.selected_file_index())?;
             layout_diagrams = diagram_layout_indices(&document, diagram_mode, graphics_enabled);
@@ -252,7 +272,13 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
             document = target_document;
             layout_diagrams = target_diagrams;
         }
-        let overlay_results = overlay_results(&tree, &document, app.overlay(), app.query());
+        let overlay_results = overlay_results(
+            &tree,
+            &document,
+            app.overlay(),
+            app.query(),
+            &git_status.entries,
+        );
         app.set_result_count(overlay_results.len());
         let terminal_width = terminal.terminal_mut().size()?.width;
         let diagram_width = terminal_width
@@ -298,6 +324,9 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                         query: app.query(),
                         query_cursor: app.query_cursor(),
                         overlay_results: &overlay_results,
+                        overlay_message: (app.overlay() == Some(app::Overlay::GitStatus))
+                            .then_some(git_status.message.as_deref())
+                            .flatten(),
                         selected_result: app.selected_result(),
                         rendered_diagrams: &layout_diagrams,
                         diagrams: &diagrams,
@@ -315,6 +344,41 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
 struct Location {
     file_index: usize,
     scroll: usize,
+}
+
+#[derive(Default)]
+struct GitStatus {
+    repository_root: Option<PathBuf>,
+    entries: Vec<git::StatusEntry>,
+    message: Option<String>,
+}
+
+impl GitStatus {
+    fn refresh(&mut self, workspace_root: &Path) {
+        self.repository_root = None;
+        self.entries.clear();
+        self.message = None;
+        match git::repository_root(workspace_root) {
+            Ok(Some(repository_root)) => match git::status(&repository_root) {
+                Ok(entries) => {
+                    self.repository_root = Some(repository_root);
+                    self.entries = entries;
+                    if self.entries.is_empty() {
+                        self.message = Some("Working tree is clean".to_owned());
+                    }
+                }
+                Err(error) => self.message = Some(error.to_string()),
+            },
+            Ok(None) => {
+                self.repository_root = None;
+                self.message = Some("Not inside a Git repository".to_owned());
+            }
+            Err(error) => {
+                self.repository_root = None;
+                self.message = Some(error.to_string());
+            }
+        }
+    }
 }
 impl Location {
     fn from_app(app: &app::App) -> Self {
@@ -354,6 +418,7 @@ fn overlay_results(
     document: &markdown::Document,
     overlay: Option<app::Overlay>,
     query: &str,
+    git_entries: &[git::StatusEntry],
 ) -> Vec<String> {
     match overlay {
         Some(app::Overlay::Toc) => document
@@ -384,6 +449,7 @@ fn overlay_results(
             .filter_map(|index| document.block_text(index))
             .map(|text| search_result_label(&text))
             .collect(),
+        Some(app::Overlay::GitStatus) => git_entries.iter().map(git::StatusEntry::label).collect(),
         None => Vec::new(),
     }
 }
