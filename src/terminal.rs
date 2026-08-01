@@ -58,6 +58,24 @@ impl<C: TerminalControl> TerminalMode<C> {
 
         result
     }
+
+    pub fn resume(&mut self) -> io::Result<()> {
+        if self.is_active {
+            return Ok(());
+        }
+        self.control.enable_raw_mode()?;
+        if let Err(error) = self.control.enter_alternate_screen() {
+            let _ = self.control.disable_raw_mode();
+            return Err(error);
+        }
+        if let Err(error) = self.control.hide_cursor() {
+            let _ = self.control.leave_alternate_screen();
+            let _ = self.control.disable_raw_mode();
+            return Err(error);
+        }
+        self.is_active = true;
+        Ok(())
+    }
 }
 
 impl<C: TerminalControl> Drop for TerminalMode<C> {
@@ -85,6 +103,15 @@ impl TerminalSession {
 
     pub fn restore(&mut self) -> io::Result<()> {
         self.mode.restore()
+    }
+
+    pub fn suspend(&mut self) -> io::Result<()> {
+        self.mode.restore()
+    }
+
+    pub fn resume(&mut self) -> io::Result<()> {
+        self.mode.resume()?;
+        self.terminal.clear()
     }
 }
 
@@ -266,6 +293,30 @@ mod tests {
                 Operation::ShowCursor,
                 Operation::LeaveAlternateScreen,
                 Operation::DisableRawMode,
+            ]
+        );
+    }
+
+    #[test]
+    fn resumes_terminal_mode_after_restoration() {
+        let (control, operations) = FakeTerminalControl::new();
+        let mut mode = TerminalMode::activate(control).unwrap();
+
+        mode.restore().unwrap();
+        mode.resume().unwrap();
+
+        assert_eq!(
+            *operations.borrow(),
+            vec![
+                Operation::EnableRawMode,
+                Operation::EnterAlternateScreen,
+                Operation::HideCursor,
+                Operation::ShowCursor,
+                Operation::LeaveAlternateScreen,
+                Operation::DisableRawMode,
+                Operation::EnableRawMode,
+                Operation::EnterAlternateScreen,
+                Operation::HideCursor,
             ]
         );
     }

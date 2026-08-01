@@ -1,4 +1,7 @@
-use std::{collections::HashSet, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
 use ratatui::{
     Frame,
@@ -12,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     app::{Focus, Overlay},
     diagram::{self, DISPLAY_HEIGHT},
+    git::{ChangeKind, TreeSign, change_symbol},
     markdown::{Block as MarkdownBlock, Document, HeadingLevel, Inline, TableAlignment},
     workspace::{FileTree, FileTreeNode},
 };
@@ -32,6 +36,7 @@ pub fn two_pane_layout(area: Rect) -> TwoPaneLayout {
 pub struct RenderState<'a> {
     pub tree_cursor: usize,
     pub collapsed_paths: &'a HashSet<PathBuf>,
+    pub git_signs: &'a HashMap<PathBuf, TreeSign>,
     pub focus: Focus,
     pub preview_scroll: usize,
     pub document: &'a Document,
@@ -52,6 +57,7 @@ pub fn render(frame: &mut Frame<'_>, tree: &FileTree, state: RenderState<'_>) {
         tree,
         state.tree_cursor,
         state.collapsed_paths,
+        state.git_signs,
         state.focus == Focus::FileTree,
     );
     render_preview(
@@ -541,9 +547,10 @@ fn render_file_tree(
     tree: &FileTree,
     tree_cursor: usize,
     collapsed_paths: &HashSet<PathBuf>,
+    git_signs: &HashMap<PathBuf, TreeSign>,
     is_focused: bool,
 ) {
-    let rows = file_tree_rows(tree, collapsed_paths);
+    let rows = file_tree_rows_with_git_signs(tree, collapsed_paths, git_signs);
     let scroll = file_tree_scroll(tree_cursor, area.height.saturating_sub(2));
     let lines = rows
         .into_iter()
@@ -575,22 +582,170 @@ pub struct FileTreeRow {
     pub path: PathBuf,
     pub file_index: Option<usize>,
     pub is_collapsible: bool,
+    git_gutter: GitGutter,
     label: String,
 }
 
+/// Stands in for the porcelain letter when only the descendants of a row changed.
+const DESCENDANT_SYMBOL: char = '•';
+
 impl FileTreeRow {
     fn into_line(self, is_selected: bool) -> Line<'static> {
+        // A background keeps the porcelain colors readable; REVERSED would turn
+        // them into blocks of color on the cursor row.
         let style = if is_selected {
-            Style::default().add_modifier(Modifier::REVERSED)
+            Style::default().bg(Color::DarkGray)
         } else {
             Style::default()
         };
 
-        Line::from(Span::styled(self.label, style))
+        let mut spans = git_gutter_spans(self.git_gutter, style);
+        spans.push(Span::styled(self.label, style));
+        Line::from(spans)
+    }
+}
+
+/// The two porcelain columns of one row, plus a separator, at a fixed offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GitGutter {
+    index: GitCell,
+    worktree: GitCell,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GitCell {
+    #[default]
+    Empty,
+    Change(ChangeKind),
+    Descendants(ChangeKind),
+}
+
+impl GitGutter {
+    fn new(own: Option<TreeSign>, descendants: DescendantSign) -> Self {
+        Self {
+            index: GitCell::new(own.and_then(|sign| sign.index), descendants.index_summary()),
+            worktree: GitCell::new(
+                own.and_then(|sign| sign.worktree),
+                descendants.worktree_summary(),
+            ),
+        }
+    }
+}
+
+impl GitCell {
+    fn new(own: Option<ChangeKind>, descendants: Option<ChangeKind>) -> Self {
+        match (own, descendants) {
+            (Some(kind), _) => Self::Change(kind),
+            (None, Some(kind)) => Self::Descendants(kind),
+            (None, None) => Self::Empty,
+        }
+    }
+}
+
+/// Merged status of everything below a row, used for collapsed and off-screen changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DescendantSign {
+    staged: bool,
+    unstaged: bool,
+    conflicted: bool,
+}
+
+impl DescendantSign {
+    fn merge(&mut self, sign: TreeSign) {
+        if sign.index == Some(ChangeKind::Conflicted)
+            || sign.worktree == Some(ChangeKind::Conflicted)
+        {
+            self.conflicted = true;
+            return;
+        }
+        // An untracked file fills both porcelain columns but stages nothing.
+        if sign.index.is_some_and(|kind| kind != ChangeKind::Untracked) {
+            self.staged = true;
+        }
+        if sign.worktree.is_some() {
+            self.unstaged = true;
+        }
+    }
+
+    fn index_summary(self) -> Option<ChangeKind> {
+        self.summary(self.staged)
+    }
+
+    fn worktree_summary(self) -> Option<ChangeKind> {
+        self.summary(self.unstaged)
+    }
+
+    fn summary(self, has_change: bool) -> Option<ChangeKind> {
+        match (self.conflicted, has_change) {
+            (true, _) => Some(ChangeKind::Conflicted),
+            (false, true) => Some(ChangeKind::Modified),
+            (false, false) => None,
+        }
+    }
+}
+
+fn descendant_sign(
+    nodes: &[FileTreeNode],
+    git_signs: &HashMap<PathBuf, TreeSign>,
+) -> DescendantSign {
+    let mut summary = DescendantSign::default();
+    collect_descendant_sign(nodes, git_signs, &mut summary);
+    summary
+}
+
+fn collect_descendant_sign(
+    nodes: &[FileTreeNode],
+    git_signs: &HashMap<PathBuf, TreeSign>,
+    summary: &mut DescendantSign,
+) {
+    for node in nodes {
+        if let Some(sign) = git_signs.get(node.path()) {
+            summary.merge(*sign);
+        }
+        collect_descendant_sign(node.children(), git_signs, summary);
+    }
+}
+
+fn git_gutter_spans(gutter: GitGutter, style: Style) -> Vec<Span<'static>> {
+    vec![
+        git_cell_span(gutter.index, true, style),
+        git_cell_span(gutter.worktree, false, style),
+        Span::styled(" ", style),
+    ]
+}
+
+fn git_cell_span(cell: GitCell, is_index: bool, style: Style) -> Span<'static> {
+    let (symbol, style) = match cell {
+        GitCell::Empty => return Span::styled(" ", style),
+        GitCell::Change(kind) => (
+            change_symbol(kind),
+            style
+                .fg(git_sign_color(kind, is_index))
+                .add_modifier(Modifier::BOLD),
+        ),
+        GitCell::Descendants(kind) => (DESCENDANT_SYMBOL, style.fg(git_sign_color(kind, is_index))),
+    };
+    Span::styled(symbol.to_string(), style)
+}
+
+fn git_sign_color(kind: ChangeKind, is_index: bool) -> Color {
+    match kind {
+        ChangeKind::Conflicted => Color::Magenta,
+        ChangeKind::Untracked => Color::Red,
+        _ if is_index => Color::Green,
+        _ => Color::Red,
     }
 }
 
 pub fn file_tree_rows(tree: &FileTree, collapsed_paths: &HashSet<PathBuf>) -> Vec<FileTreeRow> {
+    file_tree_rows_with_git_signs(tree, collapsed_paths, &HashMap::new())
+}
+
+pub fn file_tree_rows_with_git_signs(
+    tree: &FileTree,
+    collapsed_paths: &HashSet<PathBuf>,
+    git_signs: &HashMap<PathBuf, TreeSign>,
+) -> Vec<FileTreeRow> {
     let mut rows = Vec::new();
     let mut file_index = 0;
     append_tree_rows(
@@ -598,6 +753,7 @@ pub fn file_tree_rows(tree: &FileTree, collapsed_paths: &HashSet<PathBuf>) -> Ve
         0,
         &mut file_index,
         collapsed_paths,
+        git_signs,
         &mut rows,
     );
     rows
@@ -608,6 +764,7 @@ fn append_tree_rows(
     depth: usize,
     file_index: &mut usize,
     collapsed_paths: &HashSet<PathBuf>,
+    git_signs: &HashMap<PathBuf, TreeSign>,
     rows: &mut Vec<FileTreeRow>,
 ) {
     for node in nodes {
@@ -625,9 +782,17 @@ fn append_tree_rows(
                     path,
                     file_index: None,
                     is_collapsible: !children.is_empty(),
+                    git_gutter: GitGutter::new(None, descendant_sign(children, git_signs)),
                 });
                 if !is_collapsed {
-                    append_tree_rows(children, depth + 1, file_index, collapsed_paths, rows);
+                    append_tree_rows(
+                        children,
+                        depth + 1,
+                        file_index,
+                        collapsed_paths,
+                        git_signs,
+                        rows,
+                    );
                 } else {
                     *file_index += node.file_count();
                 }
@@ -641,23 +806,39 @@ fn append_tree_rows(
                         if is_collapsed { "▸" } else { "▾" },
                         name.to_string_lossy()
                     ),
-                    path,
                     file_index: Some(*file_index),
                     is_collapsible: !children.is_empty(),
+                    git_gutter: GitGutter::new(
+                        git_signs.get(&path).copied(),
+                        descendant_sign(children, git_signs),
+                    ),
+                    path,
                 });
                 *file_index += 1;
                 if !is_collapsed {
-                    append_tree_rows(children, depth + 1, file_index, collapsed_paths, rows);
+                    append_tree_rows(
+                        children,
+                        depth + 1,
+                        file_index,
+                        collapsed_paths,
+                        git_signs,
+                        rows,
+                    );
                 } else {
                     *file_index += node.file_count().saturating_sub(1);
                 }
             }
             FileTreeNode::File { name, .. } => {
+                let path = node.path().to_path_buf();
                 rows.push(FileTreeRow {
                     label: format!("{indent}  {}", name.to_string_lossy()),
-                    path: node.path().to_path_buf(),
                     file_index: Some(*file_index),
                     is_collapsible: false,
+                    git_gutter: GitGutter::new(
+                        git_signs.get(&path).copied(),
+                        DescendantSign::default(),
+                    ),
+                    path,
                 });
                 *file_index += 1;
             }
@@ -673,15 +854,22 @@ fn file_tree_scroll(tree_cursor: usize, viewport_height: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::{
-        file_tree_rows, file_tree_scroll, overlay_cursor_position, preview_lines,
-        preview_scroll_for_block, preview_scroll_for_block_with_diagrams, preview_scroll_offset,
-        two_pane_layout,
+        file_tree_rows, file_tree_rows_with_git_signs, file_tree_scroll, git_sign_color,
+        overlay_cursor_position, preview_lines, preview_scroll_for_block,
+        preview_scroll_for_block_with_diagrams, preview_scroll_offset, two_pane_layout,
     };
     use crate::diagram::DISPLAY_HEIGHT;
+    use crate::git::{ChangeKind, TreeSign};
     use crate::markdown::parse;
     use crate::workspace::FileTree;
-    use ratatui::{layout::Rect, style::Color};
-    use std::{collections::HashSet, path::PathBuf};
+    use ratatui::{
+        layout::Rect,
+        style::{Color, Modifier},
+    };
+    use std::{
+        collections::{HashMap, HashSet},
+        path::PathBuf,
+    };
 
     #[test]
     fn splits_the_available_width_between_file_tree_and_preview() {
@@ -720,6 +908,165 @@ mod tests {
         assert!(rows[1].is_collapsible);
         assert_eq!(rows[2].label, "    setup.md");
         assert_eq!(rows[2].file_index, Some(1));
+    }
+
+    #[test]
+    fn renders_git_porcelain_signs_in_a_dedicated_gutter_column() {
+        let root = PathBuf::from("workspace");
+        let tree = FileTree::from_files(
+            &root,
+            vec![
+                root.join("guide.md"),
+                root.join("guide/child.md"),
+                root.join("plain.md"),
+            ],
+        )
+        .unwrap();
+        let git_signs = HashMap::from([
+            (
+                root.join("guide.md"),
+                TreeSign {
+                    index: Some(ChangeKind::Added),
+                    worktree: Some(ChangeKind::Modified),
+                },
+            ),
+            (
+                root.join("guide/child.md"),
+                TreeSign {
+                    index: Some(ChangeKind::Untracked),
+                    worktree: Some(ChangeKind::Untracked),
+                },
+            ),
+        ]);
+
+        let lines = rendered_rows(&tree, &git_signs);
+
+        assert_eq!(line_text(&lines[0]), "AM ▾ guide.md");
+        assert_eq!(line_text(&lines[1]), "??     child.md");
+        assert_eq!(line_text(&lines[2]), "     plain.md");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Green));
+        assert_eq!(lines[0].spans[1].style.fg, Some(Color::Red));
+        assert_eq!(lines[1].spans[0].style.fg, Some(Color::Red));
+        assert_eq!(lines[1].spans[1].style.fg, Some(Color::Red));
+        assert_eq!(lines[2].spans[0].content, " ");
+        assert_eq!(lines[2].spans[0].style.fg, None);
+    }
+
+    #[test]
+    fn summarizes_descendant_changes_on_collapsible_rows() {
+        let root = PathBuf::from("workspace");
+        let tree = FileTree::from_files(
+            &root,
+            vec![
+                root.join("conflict/both.md"),
+                root.join("notes/todo.md"),
+                root.join("plain.md"),
+            ],
+        )
+        .unwrap();
+        let git_signs = HashMap::from([
+            (
+                root.join("conflict/both.md"),
+                TreeSign {
+                    index: Some(ChangeKind::Conflicted),
+                    worktree: Some(ChangeKind::Conflicted),
+                },
+            ),
+            (
+                root.join("notes/todo.md"),
+                TreeSign {
+                    index: Some(ChangeKind::Modified),
+                    worktree: None,
+                },
+            ),
+        ]);
+
+        let lines = rendered_rows(&tree, &git_signs);
+
+        assert_eq!(line_text(&lines[0]), "•• ▾ conflict/");
+        assert_eq!(line_text(&lines[2]), "•  ▾ notes/");
+        assert_eq!(line_text(&lines[3]), "M      todo.md");
+        assert_eq!(line_text(&lines[4]), "     plain.md");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Magenta));
+        assert_eq!(lines[0].spans[1].style.fg, Some(Color::Magenta));
+        assert_eq!(lines[2].spans[0].style.fg, Some(Color::Green));
+        assert_eq!(lines[2].spans[1].content, " ");
+        // The summary stays lighter than a row with its own change.
+        assert!(
+            !lines[2].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+        assert!(
+            lines[3].spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn ignores_untracked_descendants_in_the_staged_summary() {
+        let root = PathBuf::from("workspace");
+        let tree = FileTree::from_files(&root, vec![root.join("notes/draft.md")]).unwrap();
+        let git_signs = HashMap::from([(
+            root.join("notes/draft.md"),
+            TreeSign {
+                index: Some(ChangeKind::Untracked),
+                worktree: Some(ChangeKind::Untracked),
+            },
+        )]);
+
+        let lines = rendered_rows(&tree, &git_signs);
+
+        assert_eq!(line_text(&lines[0]), " • ▾ notes/");
+        assert_eq!(lines[0].spans[1].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn highlights_the_selected_row_without_dropping_the_sign_colors() {
+        let root = PathBuf::from("workspace");
+        let tree = FileTree::from_files(&root, vec![root.join("guide.md")]).unwrap();
+        let git_signs = HashMap::from([(
+            root.join("guide.md"),
+            TreeSign {
+                index: None,
+                worktree: Some(ChangeKind::Modified),
+            },
+        )]);
+
+        let rows = file_tree_rows_with_git_signs(&tree, &HashSet::new(), &git_signs);
+        let line = rows.into_iter().next().unwrap().into_line(true);
+
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| span.style.bg == Some(Color::DarkGray))
+        );
+        assert!(
+            line.spans
+                .iter()
+                .all(|span| !span.style.add_modifier.contains(Modifier::REVERSED))
+        );
+        assert_eq!(line.spans[1].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn colors_conflicts_apart_from_staged_and_unstaged_changes() {
+        assert_eq!(git_sign_color(ChangeKind::Conflicted, true), Color::Magenta);
+        assert_eq!(git_sign_color(ChangeKind::Deleted, true), Color::Green);
+        assert_eq!(git_sign_color(ChangeKind::Deleted, false), Color::Red);
+    }
+
+    fn rendered_rows(
+        tree: &FileTree,
+        git_signs: &HashMap<PathBuf, TreeSign>,
+    ) -> Vec<ratatui::text::Line<'static>> {
+        file_tree_rows_with_git_signs(tree, &HashSet::new(), git_signs)
+            .into_iter()
+            .map(|row| row.into_line(false))
+            .collect()
     }
 
     #[test]

@@ -1,15 +1,17 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
+    time::{Duration, Instant},
 };
 
 pub mod app;
 pub mod diagram;
 pub mod event;
+pub mod git;
 pub mod markdown;
 pub mod terminal;
 pub mod ui;
@@ -82,6 +84,8 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let mut diagram_cache = diagram::DiagramCache::new(picker);
     let mut diagram_mode = diagram::DisplayMode::default();
     let mut app = app::App::new();
+    let mut git_status = GitStatus::default();
+    git_status.refresh(&workspace.tree_root());
     app.set_file_count(tree.file_count());
     let mut collapsed_paths = HashSet::new();
     app.set_tree_rows(
@@ -94,8 +98,12 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let mut back_history = Vec::<Location>::new();
     let mut forward_history = Vec::<Location>::new();
     let mut last_page_query = String::new();
-
     let run_result = event::run(&mut app, &mut event_source, |app| {
+        if app.take_reload_request() {
+            git_status.refresh(&workspace.tree_root());
+        } else {
+            git_status.refresh_if_stale(&workspace.tree_root(), Instant::now());
+        }
         if let Ok(files) = workspace::discover_markdown_files(&workspace)
             && let Ok(refreshed_tree) =
                 workspace::FileTree::from_files(&workspace.tree_root(), files)
@@ -215,6 +223,17 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                 ui::preview_scroll_for_block_with_diagrams(&document, block, &layout_diagrams),
             );
         }
+        if app.take_git_diff_request()
+            && let Some(repository_root) = git_status.repository_root.as_deref()
+            && let Some(path) = tree.file_at(app.selected_file_index())
+            && let Ok(path) = path.strip_prefix(repository_root)
+        {
+            terminal.suspend()?;
+            let hunk_result = git::run_hunk_pager(repository_root, path);
+            terminal.resume()?;
+            git_status.refresh(&workspace.tree_root());
+            let _ = hunk_result;
+        }
         let files = tree_files(&tree);
         if app.take_activation_request()
             && let Some(source) = tree.file_at(app.selected_file_index())
@@ -291,6 +310,7 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
                     ui::RenderState {
                         tree_cursor: app.tree_cursor(),
                         collapsed_paths: &collapsed_paths,
+                        git_signs: &git_status.tree_signs,
                         focus: app.focus(),
                         preview_scroll: app.preview_scroll(),
                         document: &document,
@@ -315,6 +335,41 @@ fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
 struct Location {
     file_index: usize,
     scroll: usize,
+}
+
+/// The signs are always on screen, so they follow edits made outside DocSail.
+/// `git status` runs per interval instead of per tick to keep large repositories cheap.
+const GIT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct GitStatus {
+    repository_root: Option<PathBuf>,
+    tree_signs: HashMap<PathBuf, git::TreeSign>,
+    refreshed_at: Option<Instant>,
+}
+
+impl GitStatus {
+    fn refresh(&mut self, workspace_root: &Path) {
+        self.repository_root = None;
+        self.tree_signs.clear();
+        self.refreshed_at = Some(Instant::now());
+        if let Ok(Some(repository_root)) = git::repository_root(workspace_root)
+            && let Ok(entries) = git::status(&repository_root)
+        {
+            self.tree_signs = git::tree_signs(&repository_root, &entries);
+            self.repository_root = Some(repository_root);
+        }
+    }
+
+    fn refresh_if_stale(&mut self, workspace_root: &Path, now: Instant) {
+        if is_stale(self.refreshed_at, now, GIT_REFRESH_INTERVAL) {
+            self.refresh(workspace_root);
+        }
+    }
+}
+
+fn is_stale(refreshed_at: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    refreshed_at.is_none_or(|refreshed_at| now.duration_since(refreshed_at) >= interval)
 }
 impl Location {
     fn from_app(app: &app::App) -> Self {
@@ -494,9 +549,16 @@ fn selected_document(
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, fuzzy_score, next_page_match, parse_command, search_result_label};
+    use super::{
+        Command, fuzzy_score, is_stale, next_page_match, parse_command, search_result_label,
+    };
     use crate::markdown::parse;
-    use std::{collections::HashSet, ffi::OsString, path::PathBuf};
+    use std::{
+        collections::HashSet,
+        ffi::OsString,
+        path::PathBuf,
+        time::{Duration, Instant},
+    };
 
     fn arguments(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -549,6 +611,21 @@ mod tests {
             Some(0)
         );
         assert_eq!(fuzzy_score("guide/setup.md", "gs"), Some(5));
+    }
+
+    #[test]
+    fn refreshes_the_git_signs_once_per_interval() {
+        let interval = Duration::from_secs(1);
+        let now = Instant::now();
+        let refreshed_at = now.checked_sub(interval).unwrap();
+
+        assert!(is_stale(None, now, interval));
+        assert!(is_stale(Some(refreshed_at), now, interval));
+        assert!(!is_stale(
+            Some(refreshed_at + Duration::from_millis(1)),
+            now,
+            interval
+        ));
     }
 
     #[test]

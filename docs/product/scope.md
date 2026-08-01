@@ -43,10 +43,22 @@ HTML は描画せず、リテラルとして表示する。見出しは Terminal
 
 Mermaid の構文エラー、未対応図種、端末または multiplexer が画像 protocol を透過しない場合は Mermaid ソースを表示する。macOS の Ghostty 上で Herdr を使う場合は Herdr の `experimental.kitty_graphics = true` が必要である。Windows の Herdr における Kitty graphics は Herdr 側で未検証のため、v0.3.0 では Mermaid ソースを表示する。ディスクキャッシュと他図種の品質保証は v0.4.0 以降の対象とする。
 
+## v0.4.0 に含めるもの
+
+- ファイルツリー行頭の Git porcelain 状態列。起動対象が `docs/` の場合も親 Git リポジトリ全体を対象とする
+- staged、unstaged、未追跡、リネーム、競合の状態表示。staged と unstaged が併存するファイルは 2 文字の状態列で表示し、staged を緑、unstaged を赤、競合をマゼンタで色分けする
+- ディレクトリと配下を持つページには、配下の変更を集約した `•` を同じ色規則で表示する
+- 状態列は 1 秒間隔で自動更新し、DocSail の外で加えた編集にも追随する
+
+状態列はファイルツリーの行に対応するため、削除されたファイルは表示しない。
+- `g` で選択中の Markdown の `git diff HEAD` を Hunk の `pager` コマンドへ渡し、終了後に DocSail へ復帰する
+
+DocSail は Git diff を描画しない。Git リポジトリ外、Git または Hunk が利用できない環境では、`g` は何も表示しない。
+
 ## v0.1.0 から除外するもの
 
 - Mermaid 図形描画、Terminal 画像表示、外部 SVG/PNG 変換
-- Git diff、Rendered diff、Git 履歴
+- Git diff の自前描画、Rendered diff、Git 履歴
 - broken link 診断
 - Azure DevOps Wiki 固有の表示構文の網羅
 - D2、数式、HTML/CSS の完全再現、Plugin、設定・テーマシステム
