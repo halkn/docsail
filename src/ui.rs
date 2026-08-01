@@ -985,7 +985,7 @@ mod tests {
 
         assert_eq!(line_text(&lines[0]), "•• ▾ conflict/");
         assert_eq!(line_text(&lines[2]), "•  ▾ notes/");
-        assert_eq!(line_text(&lines[3]), "M     todo.md");
+        assert_eq!(line_text(&lines[3]), "M      todo.md");
         assert_eq!(line_text(&lines[4]), "     plain.md");
         assert_eq!(lines[0].spans[0].style.fg, Some(Color::Magenta));
         assert_eq!(lines[0].spans[1].style.fg, Some(Color::Magenta));
