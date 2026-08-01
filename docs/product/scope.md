@@ -45,11 +45,15 @@ Mermaid の構文エラー、未対応図種、端末または multiplexer が�
 
 ## v0.4.0 に含めるもの
 
-- `g` による Git 状態オーバーレイ。起動対象が `docs/` の場合も親 Git リポジトリ全体を対象とする
-- staged、unstaged、未追跡、削除、リネーム、競合の状態表示。staged と unstaged が併存するファイルは別行で表示する
-- 選択した変更を Hunk の `diff` コマンドで開き、終了後に DocSail へ復帰する
+- ファイルツリー行頭の Git porcelain 状態列。起動対象が `docs/` の場合も親 Git リポジトリ全体を対象とする
+- staged、unstaged、未追跡、リネーム、競合の状態表示。staged と unstaged が併存するファイルは 2 文字の状態列で表示し、staged を緑、unstaged を赤、競合をマゼンタで色分けする
+- ディレクトリと配下を持つページには、配下の変更を集約した `•` を同じ色規則で表示する
+- 状態列は 1 秒間隔で自動更新し、DocSail の外で加えた編集にも追随する
 
-DocSail は Git diff を描画しない。Git リポジトリ外、Git または Hunk が利用できない環境では、状態オーバーレイに理由を表示する。
+状態列はファイルツリーの行に対応するため、削除されたファイルは表示しない。
+- `g` で選択中の Markdown の `git diff HEAD` を Hunk の `pager` コマンドへ渡し、終了後に DocSail へ復帰する
+
+DocSail は Git diff を描画しない。Git リポジトリ外、Git または Hunk が利用できない環境では、`g` は何も表示しない。
 
 ## v0.1.0 から除外するもの
 

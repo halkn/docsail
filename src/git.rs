@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     fmt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,25 +31,38 @@ pub struct StatusEntry {
     pub kind: ChangeKind,
 }
 
-impl StatusEntry {
-    pub fn label(&self) -> String {
-        let stage = match self.stage {
-            ChangeStage::Staged => "staged",
-            ChangeStage::Unstaged => "unstaged",
-            ChangeStage::Conflicted => "conflicted",
-        };
-        let kind = match self.kind {
-            ChangeKind::Added => "added",
-            ChangeKind::Modified => "modified",
-            ChangeKind::Deleted => "deleted",
-            ChangeKind::Renamed => "renamed",
-            ChangeKind::Copied => "copied",
-            ChangeKind::TypeChanged => "type changed",
-            ChangeKind::Untracked => "untracked",
-            ChangeKind::Conflicted => "conflicted",
-        };
-        format!("{stage:10} {kind:12} {}", self.path.display())
+/// Porcelain status of one path, split into the index and worktree columns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TreeSign {
+    pub index: Option<ChangeKind>,
+    pub worktree: Option<ChangeKind>,
+}
+
+impl TreeSign {
+    fn both(kind: ChangeKind) -> Self {
+        Self {
+            index: Some(kind),
+            worktree: Some(kind),
+        }
     }
+}
+
+pub fn tree_signs(repository_root: &Path, entries: &[StatusEntry]) -> HashMap<PathBuf, TreeSign> {
+    let mut signs = HashMap::<PathBuf, TreeSign>::new();
+
+    for entry in entries {
+        let sign = signs.entry(repository_root.join(&entry.path)).or_default();
+        match entry.stage {
+            ChangeStage::Staged => sign.index = Some(entry.kind),
+            ChangeStage::Unstaged if entry.kind == ChangeKind::Untracked => {
+                *sign = TreeSign::both(ChangeKind::Untracked);
+            }
+            ChangeStage::Unstaged => sign.worktree = Some(entry.kind),
+            ChangeStage::Conflicted => *sign = TreeSign::both(ChangeKind::Conflicted),
+        }
+    }
+
+    signs
 }
 
 #[derive(Debug)]
@@ -90,25 +104,35 @@ pub fn status(repository_root: &Path) -> Result<Vec<StatusEntry>, GitError> {
     parse_status(&output.stdout)
 }
 
-pub fn run_hunk(repository_root: &Path, entry: &StatusEntry) -> Result<(), GitError> {
-    let status = hunk_command(repository_root, entry)
+pub fn run_hunk_pager(repository_root: &Path, path: &Path) -> Result<(), GitError> {
+    let mut git = Command::new("git")
+        .current_dir(repository_root)
+        .args(["diff", "HEAD", "--"])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| GitError(format!("could not run git diff: {error}")))?;
+    let diff = git
+        .stdout
+        .take()
+        .ok_or_else(|| GitError("could not read git diff output".to_owned()))?;
+    let status = Command::new("hunk")
+        .current_dir(repository_root)
+        .args(["pager", "--pager"])
+        .stdin(Stdio::from(diff))
         .status()
         .map_err(|error| GitError(format!("could not start hunk: {error}")))?;
-    if status.success() {
-        Ok(())
-    } else {
+    let git_status = git
+        .wait()
+        .map_err(|error| GitError(format!("could not wait for git diff: {error}")))?;
+    if !git_status.success() {
+        return Err(GitError(format!("git diff exited with {git_status}")));
+    }
+    if !status.success() {
         Err(GitError(format!("hunk exited with {status}")))
+    } else {
+        Ok(())
     }
-}
-
-fn hunk_command(repository_root: &Path, entry: &StatusEntry) -> Command {
-    let mut command = Command::new("hunk");
-    command.current_dir(repository_root).arg("diff");
-    if entry.stage == ChangeStage::Staged {
-        command.arg("--staged");
-    }
-    command.arg("--").arg(&entry.path);
-    command
 }
 
 fn parse_status(output: &[u8]) -> Result<Vec<StatusEntry>, GitError> {
@@ -180,10 +204,23 @@ fn change_kind(status: u8) -> Result<ChangeKind, GitError> {
     }
 }
 
+pub fn change_symbol(kind: ChangeKind) -> char {
+    match kind {
+        ChangeKind::Added => 'A',
+        ChangeKind::Modified => 'M',
+        ChangeKind::Deleted => 'D',
+        ChangeKind::Renamed => 'R',
+        ChangeKind::Copied => 'C',
+        ChangeKind::TypeChanged => 'T',
+        ChangeKind::Untracked => '?',
+        ChangeKind::Conflicted => 'U',
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ChangeKind, ChangeStage, StatusEntry, hunk_command, parse_status};
-    use std::path::PathBuf;
+    use super::{ChangeKind, ChangeStage, StatusEntry, TreeSign, parse_status, tree_signs};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn parses_staged_and_unstaged_changes_separately() {
@@ -230,23 +267,46 @@ mod tests {
     }
 
     #[test]
-    fn builds_a_staged_hunk_command_with_a_path_separator() {
-        let command = hunk_command(
-            PathBuf::from("/repo").as_path(),
-            &StatusEntry {
-                path: PathBuf::from("-notes.md"),
+    fn combines_staged_and_unstaged_statuses_into_porcelain_signs() {
+        let entries = vec![
+            StatusEntry {
+                path: PathBuf::from("guide.md"),
                 stage: ChangeStage::Staged,
+                kind: ChangeKind::Added,
+            },
+            StatusEntry {
+                path: PathBuf::from("guide.md"),
+                stage: ChangeStage::Unstaged,
                 kind: ChangeKind::Modified,
             },
-        );
+            StatusEntry {
+                path: PathBuf::from("new.md"),
+                stage: ChangeStage::Unstaged,
+                kind: ChangeKind::Untracked,
+            },
+            StatusEntry {
+                path: PathBuf::from("both.md"),
+                stage: ChangeStage::Conflicted,
+                kind: ChangeKind::Conflicted,
+            },
+        ];
 
-        assert_eq!(command.get_program(), "hunk");
+        let signs = tree_signs(Path::new("workspace"), &entries);
+
         assert_eq!(
-            command
-                .get_args()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
-            ["diff", "--staged", "--", "-notes.md"]
+            signs.get(Path::new("workspace/guide.md")),
+            Some(&TreeSign {
+                index: Some(ChangeKind::Added),
+                worktree: Some(ChangeKind::Modified),
+            })
+        );
+        assert_eq!(
+            signs.get(Path::new("workspace/new.md")),
+            Some(&TreeSign::both(ChangeKind::Untracked))
+        );
+        assert_eq!(
+            signs.get(Path::new("workspace/both.md")),
+            Some(&TreeSign::both(ChangeKind::Conflicted))
         );
     }
 }
